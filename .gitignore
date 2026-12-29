@@ -1,0 +1,33 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+secrets/
+credentials/
+
+# Oracle Wallet and certificates
+wallet/
+wallets/
+Wallet_*.zip
+*.sso
+*.p12
+*.jks
+*.pem
+*.key
+*.pfx
+sqlnet.ora
+tnsnames.ora
+ojdbc.properties
+
+# Local IDE settings
+.vscode/
+.idea/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Operating system files
+Thumbs.db
+.DS_Store
