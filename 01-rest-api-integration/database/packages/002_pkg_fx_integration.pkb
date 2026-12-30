@@ -7,11 +7,57 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
     c_base_url CONSTANT VARCHAR2(500) :=
         'https://www3.bcb.gov.br/sgspub/rest/odata/Valores';
 
-    c_series_code CONSTANT PLS_INTEGER := 1;
-    c_timeout     CONSTANT PLS_INTEGER := 30;
+    c_timeout CONSTANT PLS_INTEGER := 30;
 
-    c_initial_load_days CONSTANT PLS_INTEGER := 90;
-    c_lookback_days     CONSTANT PLS_INTEGER := 7;
+
+    ----------------------------------------------------------------
+    -- GET_SERIES_CONFIG
+    -- Reject invalid, unregistered, or disabled currency series.
+    ----------------------------------------------------------------
+
+    FUNCTION get_series_config (
+        p_series_code IN NUMBER
+    ) RETURN fx_currency_series%ROWTYPE IS
+
+        v_config fx_currency_series%ROWTYPE;
+
+    BEGIN
+
+        IF p_series_code IS NULL
+           OR p_series_code <= 0
+           OR p_series_code <> TRUNC(p_series_code)
+           OR p_series_code > 9999999999 THEN
+
+            RAISE_APPLICATION_ERROR(
+                -20017,
+                'Series code must be a positive integer of up to 10 digits.'
+            );
+
+        END IF;
+
+        SELECT *
+          INTO v_config
+          FROM fx_currency_series
+         WHERE series_code = p_series_code;
+
+        IF v_config.is_active <> 'Y' THEN
+            RAISE_APPLICATION_ERROR(
+                -20019,
+                'Currency series is inactive: ' || p_series_code
+            );
+        END IF;
+
+        RETURN v_config;
+
+    EXCEPTION
+
+        WHEN NO_DATA_FOUND THEN
+            RAISE_APPLICATION_ERROR(
+                -20018,
+                'Currency series is not registered: ' || p_series_code
+            );
+
+    END get_series_config;
 
 
     ----------------------------------------------------------------
@@ -20,6 +66,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
     ----------------------------------------------------------------
 
     PROCEDURE request_rates (
+        p_series_code IN  NUMBER,
         p_limit       IN  PLS_INTEGER,
         p_response    OUT CLOB,
         p_http_status OUT NUMBER
@@ -38,7 +85,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
         v_url := c_base_url
               || '?$filter=CodigoSerie%20in%20('
-              || c_series_code || ')'
+              || TO_CHAR(p_series_code, 'FM9999999990') || ')'
               || CHR(38) || '$format=json'
               || CHR(38) || '$orderby=Data%20desc'
               || CHR(38) || '$top=' || p_limit;
@@ -61,6 +108,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
     ----------------------------------------------------------------
 
     PROCEDURE request_period_page (
+        p_series_code IN  NUMBER,
         p_from_date   IN  DATE,
         p_to_date     IN  DATE,
         p_page_size   IN  PLS_INTEGER,
@@ -75,7 +123,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
         v_url := c_base_url
               || '?$filter=CodigoSerie%20in%20('
-              || c_series_code || ')'
+              || TO_CHAR(p_series_code, 'FM9999999990') || ')'
               || '%20and%20Data%20ge%20'
               || TO_CHAR(p_from_date, 'YYYY-MM-DD')
               || '%20and%20Data%20le%20'
@@ -122,15 +170,20 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
     ----------------------------------------------------------------
 
     FUNCTION fetch_rates (
-        p_limit IN PLS_INTEGER DEFAULT 5
+        p_limit       IN PLS_INTEGER DEFAULT 5,
+        p_series_code IN NUMBER DEFAULT 1
     ) RETURN CLOB IS
 
+        v_config      fx_currency_series%ROWTYPE;
         v_response    CLOB;
         v_http_status NUMBER;
 
     BEGIN
 
+        v_config := get_series_config(p_series_code);
+
         request_rates(
+            p_series_code => v_config.series_code,
             p_limit       => p_limit,
             p_response    => v_response,
             p_http_status => v_http_status
@@ -149,6 +202,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
     FUNCTION validate_payload (
         p_response    IN CLOB,
+        p_series_code IN NUMBER,
         p_allow_empty IN BOOLEAN DEFAULT FALSE
     ) RETURN NUMBER IS
 
@@ -198,7 +252,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
                COUNT(
                    CASE
                        WHEN series_code IS NULL
-                         OR series_code <> c_series_code
+                         OR series_code <> p_series_code
                          OR rate_date IS NULL
                          OR rate_value IS NULL
                          OR rate_value <= 0
@@ -505,57 +559,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
 
     ----------------------------------------------------------------
-    -- LOG_SUCCESS
-    -- Success log belongs to the main transaction.
+    -- WRITE_LOG
+    -- Write a complete audit record in the calling transaction.
     ----------------------------------------------------------------
 
-    PROCEDURE log_success (
-        p_started_at  IN TIMESTAMP WITH TIME ZONE,
-        p_http_status IN NUMBER,
-        p_received    IN NUMBER,
-        p_inserted    IN NUMBER,
-        p_updated     IN NUMBER,
-        p_unchanged   IN NUMBER
+    PROCEDURE write_log (
+        p_log IN fx_sync_log%ROWTYPE
     ) IS
-    BEGIN
-
-        INSERT INTO fx_sync_log (
-            started_at,
-            finished_at,
-            status,
-            http_status,
-            records_received,
-            records_inserted,
-            records_updated,
-            records_unchanged
-        ) VALUES (
-            p_started_at,
-            SYSTIMESTAMP,
-            'SUCCESS',
-            p_http_status,
-            p_received,
-            p_inserted,
-            p_updated,
-            p_unchanged
-        );
-
-    END log_success;
-
-
-    ----------------------------------------------------------------
-    -- LOG_ERROR
-    -- Preserve error information in an autonomous transaction.
-    ----------------------------------------------------------------
-
-    PROCEDURE log_error (
-        p_started_at    IN TIMESTAMP WITH TIME ZONE,
-        p_http_status   IN NUMBER,
-        p_received      IN NUMBER,
-        p_error_message IN VARCHAR2
-    ) IS
-
-        PRAGMA AUTONOMOUS_TRANSACTION;
-
     BEGIN
 
         INSERT INTO fx_sync_log (
@@ -567,18 +577,50 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
             records_inserted,
             records_updated,
             records_unchanged,
-            error_message
+            error_message,
+            series_code,
+            sync_mode,
+            requested_from_date,
+            requested_to_date,
+            execution_source,
+            http_requests,
+            pages_processed
         ) VALUES (
-            p_started_at,
+            p_log.started_at,
             SYSTIMESTAMP,
-            'ERROR',
-            p_http_status,
-            p_received,
-            0,
-            0,
-            0,
-            p_error_message
+            p_log.status,
+            p_log.http_status,
+            p_log.records_received,
+            p_log.records_inserted,
+            p_log.records_updated,
+            p_log.records_unchanged,
+            p_log.error_message,
+            p_log.series_code,
+            p_log.sync_mode,
+            p_log.requested_from_date,
+            p_log.requested_to_date,
+            p_log.execution_source,
+            p_log.http_requests,
+            p_log.pages_processed
         );
+
+    END write_log;
+
+
+    ----------------------------------------------------------------
+    -- LOG_ERROR
+    -- Preserve error information in an autonomous transaction.
+    ----------------------------------------------------------------
+
+    PROCEDURE log_error (
+        p_log IN fx_sync_log%ROWTYPE
+    ) IS
+
+        PRAGMA AUTONOMOUS_TRANSACTION;
+
+    BEGIN
+
+        write_log(p_log);
 
         COMMIT;
 
@@ -593,28 +635,22 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
     ----------------------------------------------------------------
     -- RUN_SYNC
-    -- Shared transaction boundary and orchestration for all modes.
-    -- No COMMIT here: the caller owns the successful transaction.
+    -- One configured series per transaction.
+    -- The global control lock and caller-owned commit are preserved.
     ----------------------------------------------------------------
 
     PROCEDURE run_sync (
-        p_mode      IN VARCHAR2,
-        p_limit     IN PLS_INTEGER,
-        p_from_date IN DATE DEFAULT NULL,
-        p_to_date   IN DATE DEFAULT NULL
+        p_mode             IN VARCHAR2,
+        p_limit            IN PLS_INTEGER,
+        p_series_code      IN NUMBER,
+        p_execution_source IN VARCHAR2,
+        p_from_date        IN DATE DEFAULT NULL,
+        p_to_date          IN DATE DEFAULT NULL
     ) IS
 
-        v_started_at    TIMESTAMP WITH TIME ZONE := SYSTIMESTAMP;
-        v_response      CLOB;
-        v_http_status   NUMBER;
-        v_received      NUMBER := 0;
-        v_inserted      NUMBER := 0;
-        v_updated       NUMBER := 0;
-        v_unchanged     NUMBER := 0;
-        v_error_message VARCHAR2(4000);
-
-        v_from_date      DATE;
-        v_to_date        DATE;
+        v_log            fx_sync_log%ROWTYPE;
+        v_config         fx_currency_series%ROWTYPE;
+        v_response       CLOB;
         v_last_stored    DATE;
         v_previous_date  DATE;
         v_page_last_date DATE;
@@ -624,82 +660,124 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
         v_page_inserted  NUMBER;
         v_page_updated   NUMBER;
         v_page_unchanged NUMBER;
-        v_http_requests  PLS_INTEGER := 0;
-        v_pages          PLS_INTEGER := 0;
 
     BEGIN
 
         SAVEPOINT fx_sync_start;
 
+        v_log.started_at := SYSTIMESTAMP;
+        v_log.series_code := p_series_code;
+        v_log.sync_mode := p_mode;
+        v_log.records_received := 0;
+        v_log.records_inserted := 0;
+        v_log.records_updated := 0;
+        v_log.records_unchanged := 0;
+        v_log.http_requests := 0;
+        v_log.pages_processed := 0;
+
+        -- Retain the supplied period even when validation fails.
+        IF p_mode = 'PERIOD' THEN
+            v_log.requested_from_date := TRUNC(p_from_date);
+            v_log.requested_to_date   := TRUNC(p_to_date);
+        END IF;
+
+        IF p_execution_source IS NULL
+           OR UPPER(TRIM(p_execution_source)) IS NULL
+           OR UPPER(TRIM(p_execution_source)) NOT IN ('MANUAL', 'SCHEDULED') THEN
+
+            RAISE_APPLICATION_ERROR(
+                -20020,
+                'Execution source must be MANUAL or SCHEDULED.'
+            );
+
+        END IF;
+
+        v_log.execution_source := UPPER(TRIM(p_execution_source));
+
         acquire_sync_lock;
 
-        IF p_mode = 'LATEST' THEN
+        -- Read one configuration snapshot for the entire synchronization.
+        v_config := get_series_config(p_series_code);
 
-            -- Preserve the original recent-record synchronization.
-            request_rates(
-                p_limit       => p_limit,
-                p_response    => v_response,
-                p_http_status => v_http_status
-            );
-
-            validate_http_status(v_http_status);
-
-            v_received := validate_payload(v_response);
-
-            merge_rates(
-                p_response  => v_response,
-                p_inserted  => v_inserted,
-                p_updated   => v_updated,
-                p_unchanged => v_unchanged
-            );
-
-            release_response(v_response);
-
-        ELSE
-
-            IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+        IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+            IF p_mode = 'LATEST' THEN
+                RAISE_APPLICATION_ERROR(
+                    -20001,
+                    'Record limit must be between 1 and 1000.'
+                );
+            ELSE
                 RAISE_APPLICATION_ERROR(
                     -20001,
                     'Page size must be between 1 and 1000.'
                 );
             END IF;
+        END IF;
+
+        IF p_mode = 'LATEST' THEN
+
+            -- Count the HTTP attempt even if the transport fails.
+            v_log.http_requests := v_log.http_requests + 1;
+            v_log.http_status := NULL;
+
+            request_rates(
+                p_series_code => v_config.series_code,
+                p_limit       => p_limit,
+                p_response    => v_response,
+                p_http_status => v_log.http_status
+            );
+
+            validate_http_status(v_log.http_status);
+
+            v_log.records_received := validate_payload(
+                p_response    => v_response,
+                p_series_code => v_config.series_code
+            );
+
+            merge_rates(
+                p_response  => v_response,
+                p_inserted  => v_log.records_inserted,
+                p_updated   => v_log.records_updated,
+                p_unchanged => v_log.records_unchanged
+            );
+
+            v_log.pages_processed := 1;
+
+            release_response(v_response);
+
+        ELSE
 
             IF p_mode = 'INCREMENTAL' THEN
 
-                -- Resolve the high-water mark while holding the lock.
+                -- Each series has its own independent high-water mark.
                 SELECT MAX(rate_date)
                   INTO v_last_stored
                   FROM fx_exchange_rate
-                 WHERE series_code = c_series_code;
+                 WHERE series_code = v_config.series_code;
 
-                -- Use the BCB business date, not the session time zone.
+                -- Explicit BCB business time zone, already tested.
                 SELECT TRUNC(
                            CAST(
                                (SYSTIMESTAMP AT TIME ZONE 'America/Sao_Paulo')
                                AS DATE
                            )
                        )
-                  INTO v_to_date
+                  INTO v_log.requested_to_date
                   FROM dual;
 
                 IF v_last_stored IS NULL THEN
-                    -- 90 calendar days, including the current day.
-                    v_from_date := v_to_date - (c_initial_load_days - 1);
+                    -- Initial load includes the current calendar day.
+                    v_log.requested_from_date :=
+                        v_log.requested_to_date - (v_config.initial_load_days - 1);
                 ELSE
-                    -- Recheck recent dates to catch source corrections.
-                    v_from_date := v_last_stored - c_lookback_days;
+                    v_log.requested_from_date :=
+                        v_last_stored - v_config.lookback_days;
                 END IF;
-
-            ELSE
-
-                -- DATE parameters represent inclusive calendar dates.
-                v_from_date := TRUNC(p_from_date);
-                v_to_date   := TRUNC(p_to_date);
 
             END IF;
 
-            IF v_from_date IS NULL OR v_to_date IS NULL
-               OR v_from_date > v_to_date THEN
+            IF v_log.requested_from_date IS NULL
+               OR v_log.requested_to_date IS NULL
+               OR v_log.requested_from_date > v_log.requested_to_date THEN
 
                 RAISE_APPLICATION_ERROR(
                     -20012,
@@ -710,24 +788,25 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
             LOOP
 
-                -- Clear the previous status before each HTTP attempt.
-                v_http_status := NULL;
+                -- Clear the last status and count each new HTTP attempt.
+                v_log.http_status := NULL;
+                v_log.http_requests := v_log.http_requests + 1;
 
                 request_period_page(
-                    p_from_date   => v_from_date,
-                    p_to_date     => v_to_date,
+                    p_series_code => v_config.series_code,
+                    p_from_date   => v_log.requested_from_date,
+                    p_to_date     => v_log.requested_to_date,
                     p_page_size   => p_limit,
                     p_skip        => v_skip,
                     p_response    => v_response,
-                    p_http_status => v_http_status
+                    p_http_status => v_log.http_status
                 );
 
-                v_http_requests := v_http_requests + 1;
-
-                validate_http_status(v_http_status);
+                validate_http_status(v_log.http_status);
 
                 v_page_count := validate_payload(
                     p_response    => v_response,
+                    p_series_code => v_config.series_code,
                     p_allow_empty => TRUE
                 );
 
@@ -737,12 +816,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
                     EXIT;
                 END IF;
 
-                v_received := v_received + v_page_count;
+                v_log.records_received :=
+                    v_log.records_received + v_page_count;
 
                 validate_period_page(
                     p_response      => v_response,
-                    p_from_date     => v_from_date,
-                    p_to_date       => v_to_date,
+                    p_from_date     => v_log.requested_from_date,
+                    p_to_date       => v_log.requested_to_date,
                     p_page_count    => v_page_count,
                     p_page_size     => p_limit,
                     p_previous_date => v_previous_date,
@@ -766,15 +846,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
                 END IF;
 
-                v_inserted  := v_inserted  + v_page_inserted;
-                v_updated   := v_updated   + v_page_updated;
-                v_unchanged := v_unchanged + v_page_unchanged;
-                v_pages     := v_pages + 1;
+                v_log.records_inserted :=
+                    v_log.records_inserted + v_page_inserted;
+                v_log.records_updated :=
+                    v_log.records_updated + v_page_updated;
+                v_log.records_unchanged :=
+                    v_log.records_unchanged + v_page_unchanged;
+                v_log.pages_processed := v_log.pages_processed + 1;
 
                 -- Advance by the actual number of returned records.
-                -- A short nonempty page is not treated as the final page.
                 v_skip := v_skip + v_page_count;
-
                 v_previous_date := v_page_last_date;
 
                 release_response(v_response);
@@ -783,8 +864,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
         END IF;
 
-        IF v_received <>
-           v_inserted + v_updated + v_unchanged THEN
+        IF v_log.records_received <>
+           v_log.records_inserted
+           + v_log.records_updated
+           + v_log.records_unchanged THEN
 
             RAISE_APPLICATION_ERROR(
                 -20011,
@@ -793,38 +876,38 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
         END IF;
 
-        -- One success log for the complete synchronization.
-        log_success(
-            p_started_at  => v_started_at,
-            p_http_status => v_http_status,
-            p_received    => v_received,
-            p_inserted    => v_inserted,
-            p_updated     => v_updated,
-            p_unchanged   => v_unchanged
-        );
+        v_log.status := 'SUCCESS';
+
+        -- One success log for the entire series synchronization.
+        write_log(v_log);
 
         DBMS_OUTPUT.PUT_LINE('Synchronization successful.');
+        DBMS_OUTPUT.PUT_LINE(
+            'Series: ' || v_config.series_code || ' ('
+            || v_config.base_currency || '/'
+            || v_config.quote_currency || ')'
+        );
+        DBMS_OUTPUT.PUT_LINE('Mode: ' || p_mode);
 
         IF p_mode <> 'LATEST' THEN
-            DBMS_OUTPUT.PUT_LINE('Mode: ' || p_mode);
             DBMS_OUTPUT.PUT_LINE(
-                'Period: ' || TO_CHAR(v_from_date, 'YYYY-MM-DD')
-                || ' to ' || TO_CHAR(v_to_date, 'YYYY-MM-DD')
+                'Period: ' || TO_CHAR(v_log.requested_from_date, 'YYYY-MM-DD')
+                || ' to ' || TO_CHAR(v_log.requested_to_date, 'YYYY-MM-DD')
             );
-            DBMS_OUTPUT.PUT_LINE('HTTP requests: ' || v_http_requests);
-            DBMS_OUTPUT.PUT_LINE('Nonempty pages: ' || v_pages);
         END IF;
 
-        DBMS_OUTPUT.PUT_LINE('Records received: ' || v_received);
-        DBMS_OUTPUT.PUT_LINE('Records inserted: ' || v_inserted);
-        DBMS_OUTPUT.PUT_LINE('Records updated: ' || v_updated);
-        DBMS_OUTPUT.PUT_LINE('Records unchanged: ' || v_unchanged);
+        DBMS_OUTPUT.PUT_LINE('HTTP requests: ' || v_log.http_requests);
+        DBMS_OUTPUT.PUT_LINE('Nonempty pages: ' || v_log.pages_processed);
+        DBMS_OUTPUT.PUT_LINE('Records received: ' || v_log.records_received);
+        DBMS_OUTPUT.PUT_LINE('Records inserted: ' || v_log.records_inserted);
+        DBMS_OUTPUT.PUT_LINE('Records updated: ' || v_log.records_updated);
+        DBMS_OUTPUT.PUT_LINE('Records unchanged: ' || v_log.records_unchanged);
 
     EXCEPTION
 
         WHEN OTHERS THEN
 
-            v_error_message := SUBSTR(
+            v_log.error_message := SUBSTR(
                 SQLERRM || CHR(10)
                 || DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
                 1,
@@ -832,6 +915,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
             );
 
             ROLLBACK TO fx_sync_start;
+
+            -- DML from this synchronization was rolled back. Keep the
+            -- request/page attempt metrics, but not successful DML counts.
+            v_log.status := 'ERROR';
+            v_log.records_inserted := 0;
+            v_log.records_updated := 0;
+            v_log.records_unchanged := 0;
 
             -- LOB cleanup must not replace the original exception.
             BEGIN
@@ -843,12 +933,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
             BEGIN
 
-                log_error(
-                    p_started_at    => v_started_at,
-                    p_http_status   => v_http_status,
-                    p_received      => v_received,
-                    p_error_message => v_error_message
-                );
+                log_error(v_log);
 
             EXCEPTION
 
@@ -866,17 +951,21 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
     ----------------------------------------------------------------
     -- SYNC_RATES
-    -- Backward-compatible entry point.
+    -- Backward-compatible entry point; USD remains the default.
     ----------------------------------------------------------------
 
     PROCEDURE sync_rates (
-        p_limit IN PLS_INTEGER DEFAULT 5
+        p_limit            IN PLS_INTEGER DEFAULT 5,
+        p_series_code      IN NUMBER DEFAULT 1,
+        p_execution_source IN VARCHAR2 DEFAULT 'MANUAL'
     ) IS
     BEGIN
 
         run_sync(
-            p_mode  => 'LATEST',
-            p_limit => p_limit
+            p_mode             => 'LATEST',
+            p_limit            => p_limit,
+            p_series_code      => p_series_code,
+            p_execution_source => p_execution_source
         );
 
     END sync_rates;
@@ -888,17 +977,21 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
     ----------------------------------------------------------------
 
     PROCEDURE sync_period (
-        p_from_date IN DATE,
-        p_to_date   IN DATE,
-        p_page_size IN PLS_INTEGER DEFAULT 100
+        p_from_date        IN DATE,
+        p_to_date          IN DATE,
+        p_page_size        IN PLS_INTEGER DEFAULT 100,
+        p_series_code      IN NUMBER DEFAULT 1,
+        p_execution_source IN VARCHAR2 DEFAULT 'MANUAL'
     ) IS
     BEGIN
 
         run_sync(
-            p_mode      => 'PERIOD',
-            p_limit     => p_page_size,
-            p_from_date => p_from_date,
-            p_to_date   => p_to_date
+            p_mode             => 'PERIOD',
+            p_limit            => p_page_size,
+            p_series_code      => p_series_code,
+            p_execution_source => p_execution_source,
+            p_from_date        => p_from_date,
+            p_to_date          => p_to_date
         );
 
     END sync_period;
@@ -906,17 +999,21 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
     ----------------------------------------------------------------
     -- SYNC_INCREMENTAL
-    -- Resolve the interval from the latest stored exchange rate.
+    -- Resolve the interval using the selected series configuration.
     ----------------------------------------------------------------
 
     PROCEDURE sync_incremental (
-        p_page_size IN PLS_INTEGER DEFAULT 100
+        p_page_size        IN PLS_INTEGER DEFAULT 100,
+        p_series_code      IN NUMBER DEFAULT 1,
+        p_execution_source IN VARCHAR2 DEFAULT 'MANUAL'
     ) IS
     BEGIN
 
         run_sync(
-            p_mode  => 'INCREMENTAL',
-            p_limit => p_page_size
+            p_mode             => 'INCREMENTAL',
+            p_limit            => p_page_size,
+            p_series_code      => p_series_code,
+            p_execution_source => p_execution_source
         );
 
     END sync_incremental;
