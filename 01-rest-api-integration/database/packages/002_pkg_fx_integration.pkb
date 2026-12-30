@@ -10,6 +10,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
     c_series_code CONSTANT PLS_INTEGER := 1;
     c_timeout     CONSTANT PLS_INTEGER := 30;
 
+    c_initial_load_days CONSTANT PLS_INTEGER := 90;
+    c_lookback_days     CONSTANT PLS_INTEGER := 7;
+
 
     ----------------------------------------------------------------
     -- REQUEST_RATES
@@ -49,6 +52,48 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
         p_http_status := APEX_WEB_SERVICE.G_STATUS_CODE;
 
     END request_rates;
+
+
+    ----------------------------------------------------------------
+    -- REQUEST_PERIOD_PAGE
+    -- Retrieve one page in ascending, deterministic date order.
+    -- The range and page size are validated by RUN_SYNC.
+    ----------------------------------------------------------------
+
+    PROCEDURE request_period_page (
+        p_from_date   IN  DATE,
+        p_to_date     IN  DATE,
+        p_page_size   IN  PLS_INTEGER,
+        p_skip        IN  PLS_INTEGER,
+        p_response    OUT CLOB,
+        p_http_status OUT NUMBER
+    ) IS
+
+        v_url VARCHAR2(4000);
+
+    BEGIN
+
+        v_url := c_base_url
+              || '?$filter=CodigoSerie%20in%20('
+              || c_series_code || ')'
+              || '%20and%20Data%20ge%20'
+              || TO_CHAR(p_from_date, 'YYYY-MM-DD')
+              || '%20and%20Data%20le%20'
+              || TO_CHAR(p_to_date, 'YYYY-MM-DD')
+              || CHR(38) || '$format=json'
+              || CHR(38) || '$orderby=Data%20asc'
+              || CHR(38) || '$top=' || p_page_size
+              || CHR(38) || '$skip=' || p_skip;
+
+        p_response := APEX_WEB_SERVICE.MAKE_REST_REQUEST(
+            p_url              => v_url,
+            p_http_method      => 'GET',
+            p_transfer_timeout => c_timeout
+        );
+
+        p_http_status := APEX_WEB_SERVICE.G_STATUS_CODE;
+
+    END request_period_page;
 
 
     ----------------------------------------------------------------
@@ -103,7 +148,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
     ----------------------------------------------------------------
 
     FUNCTION validate_payload (
-        p_response IN CLOB
+        p_response    IN CLOB,
+        p_allow_empty IN BOOLEAN DEFAULT FALSE
     ) RETURN NUMBER IS
 
         v_json           JSON_OBJECT_T;
@@ -139,6 +185,15 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
             );
         END IF;
 
+        -- Offset pagination was verified against the BCB endpoint.
+        -- Fail explicitly if the service changes to continuation links.
+        IF p_allow_empty AND v_json.has('@odata.nextLink') THEN
+            RAISE_APPLICATION_ERROR(
+                -20015,
+                'Unexpected OData continuation link. Review pagination.'
+            );
+        END IF;
+
         SELECT COUNT(*),
                COUNT(
                    CASE
@@ -170,7 +225,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
                )
           );
 
-        IF v_total = 0 THEN
+        IF v_total = 0 AND NOT p_allow_empty THEN
             RAISE_APPLICATION_ERROR(
                 -20003,
                 'The API returned no exchange rates.'
@@ -194,6 +249,117 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
         RETURN v_total;
 
     END validate_payload;
+
+
+    ----------------------------------------------------------------
+    -- VALIDATE_PERIOD_PAGE
+    -- Reject dates outside the requested interval, unexpected page
+    -- sizes, and duplicate or out-of-order dates across pages.
+    ----------------------------------------------------------------
+
+    PROCEDURE validate_period_page (
+        p_response      IN  CLOB,
+        p_from_date     IN  DATE,
+        p_to_date       IN  DATE,
+        p_page_count    IN  NUMBER,
+        p_page_size     IN  PLS_INTEGER,
+        p_previous_date IN  DATE,
+        p_last_date     OUT DATE
+    ) IS
+
+        v_first_date DATE;
+        v_last_date  DATE;
+        v_bad_order  NUMBER;
+
+    BEGIN
+
+        IF p_page_count > p_page_size THEN
+            RAISE_APPLICATION_ERROR(
+                -20013,
+                'The API returned more records than the page size.'
+            );
+        END IF;
+
+        SELECT MIN(rate_date),
+               MAX(rate_date),
+               COUNT(
+                   CASE
+                       WHEN previous_date IS NOT NULL
+                        AND rate_date <= previous_date
+                       THEN 1
+                   END
+               )
+          INTO v_first_date,
+               v_last_date,
+               v_bad_order
+          FROM (
+              SELECT rate_date,
+                     LAG(rate_date) OVER (
+                         ORDER BY row_position
+                     ) AS previous_date
+                FROM (
+                    SELECT jt.row_position,
+                           TO_DATE(
+                               jt.rate_date,
+                               'FXYYYY-MM-DD'
+                           ) AS rate_date
+                      FROM JSON_TABLE(
+                           p_response,
+                           '$.value[*]'
+                           ERROR ON ERROR
+                           COLUMNS (
+                               row_position FOR ORDINALITY,
+                               rate_date VARCHAR2(10) PATH '$.Data'
+                           )
+                      ) jt
+                )
+          );
+
+        IF v_first_date < p_from_date
+           OR v_last_date > p_to_date THEN
+
+            RAISE_APPLICATION_ERROR(
+                -20014,
+                'The API returned dates outside the requested period.'
+            );
+
+        END IF;
+
+        IF v_bad_order > 0
+           OR (p_previous_date IS NOT NULL
+               AND v_first_date <= p_previous_date) THEN
+
+            RAISE_APPLICATION_ERROR(
+                -20016,
+                'The API returned duplicate or out-of-order page dates.'
+            );
+
+        END IF;
+
+        p_last_date := v_last_date;
+
+    END validate_period_page;
+
+
+    ----------------------------------------------------------------
+    -- RELEASE_RESPONSE
+    -- Avoid accumulating temporary LOBs during multi-page requests.
+    ----------------------------------------------------------------
+
+    PROCEDURE release_response (
+        p_response IN OUT CLOB
+    ) IS
+    BEGIN
+
+        IF p_response IS NOT NULL THEN
+            IF DBMS_LOB.ISTEMPORARY(p_response) = 1 THEN
+                DBMS_LOB.FREETEMPORARY(p_response);
+            END IF;
+        END IF;
+
+        p_response := NULL;
+
+    END release_response;
 
 
     ----------------------------------------------------------------
@@ -426,12 +592,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
 
     ----------------------------------------------------------------
-    -- SYNC_RATES
-    -- Orchestrate the entire synchronization process.
+    -- RUN_SYNC
+    -- Shared transaction boundary and orchestration for all modes.
+    -- No COMMIT here: the caller owns the successful transaction.
     ----------------------------------------------------------------
 
-    PROCEDURE sync_rates (
-        p_limit IN PLS_INTEGER DEFAULT 5
+    PROCEDURE run_sync (
+        p_mode      IN VARCHAR2,
+        p_limit     IN PLS_INTEGER,
+        p_from_date IN DATE DEFAULT NULL,
+        p_to_date   IN DATE DEFAULT NULL
     ) IS
 
         v_started_at    TIMESTAMP WITH TIME ZONE := SYSTIMESTAMP;
@@ -443,28 +613,175 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
         v_unchanged     NUMBER := 0;
         v_error_message VARCHAR2(4000);
 
+        v_from_date      DATE;
+        v_to_date        DATE;
+        v_last_stored    DATE;
+        v_previous_date  DATE;
+        v_page_last_date DATE;
+
+        v_skip           PLS_INTEGER := 0;
+        v_page_count     NUMBER;
+        v_page_inserted  NUMBER;
+        v_page_updated   NUMBER;
+        v_page_unchanged NUMBER;
+        v_http_requests  PLS_INTEGER := 0;
+        v_pages          PLS_INTEGER := 0;
+
     BEGIN
 
         SAVEPOINT fx_sync_start;
 
         acquire_sync_lock;
 
-        request_rates(
-            p_limit       => p_limit,
-            p_response    => v_response,
-            p_http_status => v_http_status
-        );
+        IF p_mode = 'LATEST' THEN
 
-        validate_http_status(v_http_status);
+            -- Preserve the original recent-record synchronization.
+            request_rates(
+                p_limit       => p_limit,
+                p_response    => v_response,
+                p_http_status => v_http_status
+            );
 
-        v_received := validate_payload(v_response);
+            validate_http_status(v_http_status);
 
-        merge_rates(
-            p_response  => v_response,
-            p_inserted  => v_inserted,
-            p_updated   => v_updated,
-            p_unchanged => v_unchanged
-        );
+            v_received := validate_payload(v_response);
+
+            merge_rates(
+                p_response  => v_response,
+                p_inserted  => v_inserted,
+                p_updated   => v_updated,
+                p_unchanged => v_unchanged
+            );
+
+            release_response(v_response);
+
+        ELSE
+
+            IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+                RAISE_APPLICATION_ERROR(
+                    -20001,
+                    'Page size must be between 1 and 1000.'
+                );
+            END IF;
+
+            IF p_mode = 'INCREMENTAL' THEN
+
+                -- Resolve the high-water mark while holding the lock.
+                SELECT MAX(rate_date)
+                  INTO v_last_stored
+                  FROM fx_exchange_rate
+                 WHERE series_code = c_series_code;
+
+                -- Use the BCB business date, not the session time zone.
+                SELECT TRUNC(
+                           CAST(
+                               (SYSTIMESTAMP AT TIME ZONE 'America/Sao_Paulo')
+                               AS DATE
+                           )
+                       )
+                  INTO v_to_date
+                  FROM dual;
+
+                IF v_last_stored IS NULL THEN
+                    -- 90 calendar days, including the current day.
+                    v_from_date := v_to_date - (c_initial_load_days - 1);
+                ELSE
+                    -- Recheck recent dates to catch source corrections.
+                    v_from_date := v_last_stored - c_lookback_days;
+                END IF;
+
+            ELSE
+
+                -- DATE parameters represent inclusive calendar dates.
+                v_from_date := TRUNC(p_from_date);
+                v_to_date   := TRUNC(p_to_date);
+
+            END IF;
+
+            IF v_from_date IS NULL OR v_to_date IS NULL
+               OR v_from_date > v_to_date THEN
+
+                RAISE_APPLICATION_ERROR(
+                    -20012,
+                    'A valid start and end date are required.'
+                );
+
+            END IF;
+
+            LOOP
+
+                -- Clear the previous status before each HTTP attempt.
+                v_http_status := NULL;
+
+                request_period_page(
+                    p_from_date   => v_from_date,
+                    p_to_date     => v_to_date,
+                    p_page_size   => p_limit,
+                    p_skip        => v_skip,
+                    p_response    => v_response,
+                    p_http_status => v_http_status
+                );
+
+                v_http_requests := v_http_requests + 1;
+
+                validate_http_status(v_http_status);
+
+                v_page_count := validate_payload(
+                    p_response    => v_response,
+                    p_allow_empty => TRUE
+                );
+
+                -- Only a valid empty array ends offset pagination.
+                IF v_page_count = 0 THEN
+                    release_response(v_response);
+                    EXIT;
+                END IF;
+
+                v_received := v_received + v_page_count;
+
+                validate_period_page(
+                    p_response      => v_response,
+                    p_from_date     => v_from_date,
+                    p_to_date       => v_to_date,
+                    p_page_count    => v_page_count,
+                    p_page_size     => p_limit,
+                    p_previous_date => v_previous_date,
+                    p_last_date     => v_page_last_date
+                );
+
+                merge_rates(
+                    p_response  => v_response,
+                    p_inserted  => v_page_inserted,
+                    p_updated   => v_page_updated,
+                    p_unchanged => v_page_unchanged
+                );
+
+                IF v_page_count <>
+                   v_page_inserted + v_page_updated + v_page_unchanged THEN
+
+                    RAISE_APPLICATION_ERROR(
+                        -20011,
+                        'Received page record count is inconsistent.'
+                    );
+
+                END IF;
+
+                v_inserted  := v_inserted  + v_page_inserted;
+                v_updated   := v_updated   + v_page_updated;
+                v_unchanged := v_unchanged + v_page_unchanged;
+                v_pages     := v_pages + 1;
+
+                -- Advance by the actual number of returned records.
+                -- A short nonempty page is not treated as the final page.
+                v_skip := v_skip + v_page_count;
+
+                v_previous_date := v_page_last_date;
+
+                release_response(v_response);
+
+            END LOOP;
+
+        END IF;
 
         IF v_received <>
            v_inserted + v_updated + v_unchanged THEN
@@ -476,6 +793,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
         END IF;
 
+        -- One success log for the complete synchronization.
         log_success(
             p_started_at  => v_started_at,
             p_http_status => v_http_status,
@@ -486,6 +804,17 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
         );
 
         DBMS_OUTPUT.PUT_LINE('Synchronization successful.');
+
+        IF p_mode <> 'LATEST' THEN
+            DBMS_OUTPUT.PUT_LINE('Mode: ' || p_mode);
+            DBMS_OUTPUT.PUT_LINE(
+                'Period: ' || TO_CHAR(v_from_date, 'YYYY-MM-DD')
+                || ' to ' || TO_CHAR(v_to_date, 'YYYY-MM-DD')
+            );
+            DBMS_OUTPUT.PUT_LINE('HTTP requests: ' || v_http_requests);
+            DBMS_OUTPUT.PUT_LINE('Nonempty pages: ' || v_pages);
+        END IF;
+
         DBMS_OUTPUT.PUT_LINE('Records received: ' || v_received);
         DBMS_OUTPUT.PUT_LINE('Records inserted: ' || v_inserted);
         DBMS_OUTPUT.PUT_LINE('Records updated: ' || v_updated);
@@ -503,6 +832,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
             );
 
             ROLLBACK TO fx_sync_start;
+
+            -- LOB cleanup must not replace the original exception.
+            BEGIN
+                release_response(v_response);
+            EXCEPTION
+                WHEN OTHERS THEN
+                    NULL;
+            END;
 
             BEGIN
 
@@ -524,7 +861,65 @@ CREATE OR REPLACE PACKAGE BODY pkg_fx_integration AS
 
             RAISE;
 
+    END run_sync;
+
+
+    ----------------------------------------------------------------
+    -- SYNC_RATES
+    -- Backward-compatible entry point.
+    ----------------------------------------------------------------
+
+    PROCEDURE sync_rates (
+        p_limit IN PLS_INTEGER DEFAULT 5
+    ) IS
+    BEGIN
+
+        run_sync(
+            p_mode  => 'LATEST',
+            p_limit => p_limit
+        );
+
     END sync_rates;
+
+
+    ----------------------------------------------------------------
+    -- SYNC_PERIOD
+    -- Synchronize a caller-supplied inclusive date interval.
+    ----------------------------------------------------------------
+
+    PROCEDURE sync_period (
+        p_from_date IN DATE,
+        p_to_date   IN DATE,
+        p_page_size IN PLS_INTEGER DEFAULT 100
+    ) IS
+    BEGIN
+
+        run_sync(
+            p_mode      => 'PERIOD',
+            p_limit     => p_page_size,
+            p_from_date => p_from_date,
+            p_to_date   => p_to_date
+        );
+
+    END sync_period;
+
+
+    ----------------------------------------------------------------
+    -- SYNC_INCREMENTAL
+    -- Resolve the interval from the latest stored exchange rate.
+    ----------------------------------------------------------------
+
+    PROCEDURE sync_incremental (
+        p_page_size IN PLS_INTEGER DEFAULT 100
+    ) IS
+    BEGIN
+
+        run_sync(
+            p_mode  => 'INCREMENTAL',
+            p_limit => p_page_size
+        );
+
+    END sync_incremental;
 
 END pkg_fx_integration;
 /
