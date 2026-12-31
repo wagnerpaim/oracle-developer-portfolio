@@ -40,7 +40,7 @@ A collection of six hands-on technical demonstrations focused on advanced Oracle
 
 |---|---|---|
 
-| 01 - REST API Integration | Jan - Feb | Planned |
+| [01 - REST API Integration](01-rest-api-integration/README.md) | Jan - Feb | Completed |
 
 | 02 - Secure ORDS API | Mar - Apr | Planned |
 
